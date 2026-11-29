@@ -1,4 +1,4 @@
-import { calcLevel, getCropState, calculateP2PTax, chooseHarvestQuality, randomInt, isValidIdempotencyKey, deterministicStoryChoice } from './core.mjs';
+import { calcLevel, getCropState, calculateP2PTax, chooseHarvestQuality, randomInt, isValidIdempotencyKey, deterministicStoryChoice, isP2PPublicReady } from './core.mjs';
 import { validateTelegramInitData, createSession, verifySession, telegramBotCall, verifyWebhookSecret } from './telegram.mjs';
 import { selectDramaEvent } from './drama.mjs';
 import { webFiles } from './web.mjs';
@@ -241,8 +241,13 @@ async function isP2PPublicEnabled(db) {
     getConfig(db, 'p2p_dispute_resolution_ready', false),
     getConfig(db, 'p2p_emergency_paused', false),
   ]);
-  return requested === true && policy === true && moderation === true
-    && disputeResolution === true && paused !== true;
+  return isP2PPublicReady({
+    requested,
+    policyApproved: policy,
+    moderationReady: moderation,
+    disputeResolutionReady: disputeResolution,
+    emergencyPaused: paused,
+  });
 }
 
 async function requireP2PAccess(db, env) {
@@ -969,7 +974,7 @@ async function adminSummary(db) {
     one(db, "SELECT COUNT(*) AS count FROM p2p_disputes WHERE status IN ('OPEN','UNDER_REVIEW')"),
     one(db, "SELECT COUNT(*) AS count FROM p2p_listings WHERE status='ACTIVE'"),
     one(db, "SELECT COUNT(*) AS count FROM fraud_signals WHERE status='OPEN'"),
-    Promise.all(['official_market_paused','p2p_public_enabled','p2p_policy_approved','p2p_moderation_ready','p2p_emergency_paused'].map(async (key) => [key, await getConfig(db, key, key === 'p2p_emergency_paused' || key === 'official_market_paused' ? false : false)])),
+    Promise.all([['official_market_paused',false],['p2p_public_enabled',false],['p2p_policy_approved',false],['p2p_moderation_ready',false],['p2p_dispute_resolution_ready',false],['p2p_emergency_paused',false],['p2p_tax_bps',500]].map(async ([key,fallback]) => [key, await getConfig(db, key, fallback)])),
     all(db, 'SELECT COALESCE(SUM(amount_minor),0) AS amount_minor, currency FROM operating_expenses GROUP BY currency'),
     all(db, 'SELECT currency,COALESCE(SUM(net_amount_minor),0) AS net_proceeds_minor,COALESCE(SUM(gross_stars),0) AS reported_gross_stars,COUNT(*) AS reports FROM stars_payout_reports GROUP BY currency'),
   ]);
@@ -1020,16 +1025,17 @@ async function adminControlUpdate(request, env, actor) {
   const body = await bodyJSON(request);
   const key = requireText(body.key, 'key', 80);
   const reason = requireReason(body.reason);
-  const permitted = new Set(['official_market_paused','p2p_public_enabled','p2p_policy_approved','p2p_moderation_ready','p2p_emergency_paused','p2p_tax_bps']);
+  const permitted = new Set(['official_market_paused','p2p_public_enabled','p2p_policy_approved','p2p_moderation_ready','p2p_dispute_resolution_ready','p2p_emergency_paused','p2p_tax_bps']);
   if (!permitted.has(key)) throw new HttpError(400, 'Konfigurasi ini tidak dapat diubah melalui endpoint ini.');
-  if (key === 'p2p_policy_approved' || key === 'p2p_moderation_ready') requireRole(actor, ['OWNER']);
+  if (key === 'p2p_policy_approved' || key === 'p2p_moderation_ready' || key === 'p2p_dispute_resolution_ready') requireRole(actor, ['OWNER']);
   let value = body.value;
   if (key === 'p2p_tax_bps') value = requireInt(value, 'value', 0, 1000);
   else if (typeof value !== 'boolean') throw new HttpError(400, 'value harus berupa boolean.');
   const requested = key === 'p2p_public_enabled' ? value : await getConfig(env.DB, 'p2p_public_enabled', false);
   const policy = key === 'p2p_policy_approved' ? value : await getConfig(env.DB, 'p2p_policy_approved', false);
   const moderation = key === 'p2p_moderation_ready' ? value : await getConfig(env.DB, 'p2p_moderation_ready', false);
-  if (requested === true && (policy !== true || moderation !== true)) throw new HttpError(409, 'P2P publik belum dapat diaktifkan: policy approval dan kesiapan moderasi harus tercatat lebih dahulu.');
+  const disputeResolution = key === 'p2p_dispute_resolution_ready' ? value : await getConfig(env.DB, 'p2p_dispute_resolution_ready', false);
+  if (requested === true && (policy !== true || moderation !== true || disputeResolution !== true)) throw new HttpError(409, 'P2P publik belum dapat diaktifkan: persetujuan kebijakan, kesiapan moderasi, dan kesiapan penyelesaian sengketa harus tercatat terlebih dahulu.');
   const oldValue = await getConfig(env.DB, key, null);
   const latest = await one(env.DB, 'SELECT COALESCE(MAX(version),0) AS version FROM market_economy_config WHERE config_key=?', key);
   const version = Number(latest.version) + 1;
