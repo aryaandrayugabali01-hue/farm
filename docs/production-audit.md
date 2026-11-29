@@ -103,3 +103,10 @@
 - Admin resolution actions `RESOLVED_BUYER` and `RESOLVED_SELLER` are rejected until reversible settlement is implemented and tested. `REJECTED` remains available for a dispute that is dismissed without reversing settlement.
 - The P2P public gate requires dispute readiness, so this defect keeps public P2P fail-closed. Production flags remain OFF.
 - Added endpoint-level unit tests using a database stub that proves these blocked decisions do not write to D1.
+
+## P2P safety patch — application 2.1.18
+
+- The admin API now rejects `p2p_dispute_resolution_ready=true` because settlement reversal is not implemented.
+- `RESOLVED_BUYER` and `RESOLVED_SELLER` dispute decisions now return HTTP 409 instead of recording an outcome without returning funds/items. Dismissal as `REJECTED` remains available with audit logging.
+- The public P2P readiness gate stays false until an actual escrow hold/reversal implementation and tests are added.
+- This source patch is application version `2.1.18`; it is deployed only after CI passes.
