@@ -6,7 +6,8 @@ import {
   calculateP2PTax,
   chooseHarvestQuality,
   deterministicStoryChoice,
-  isValidIdempotencyKey
+  isValidIdempotencyKey,
+  isP2PPublicReady
 } from "../src/core.mjs";
 
 test("level progression advances at cumulative XP thresholds", () => {
@@ -80,4 +81,20 @@ test("idempotency keys accept bounded safe identifiers only", () => {
   assert.equal(isValidIdempotencyKey("plant:plot-001"), true);
   assert.equal(isValidIdempotencyKey("short"), false);
   assert.equal(isValidIdempotencyKey("bad key with spaces"), false);
+});
+
+test("P2P public access requires policy, moderation, and dispute readiness", () => {
+  const complete = {
+    requested: true,
+    policyApproved: true,
+    moderationReady: true,
+    disputeResolutionReady: true,
+    emergencyPaused: false
+  };
+  assert.equal(isP2PPublicReady(complete), true);
+  for (const key of ["requested", "policyApproved", "moderationReady", "disputeResolutionReady"]) {
+    assert.equal(isP2PPublicReady({ ...complete, [key]: false }), false, key);
+  }
+  assert.equal(isP2PPublicReady({ ...complete, emergencyPaused: true }), false);
+  assert.equal(isP2PPublicReady({ ...complete, disputeResolutionReady: 1 }), false);
 });
