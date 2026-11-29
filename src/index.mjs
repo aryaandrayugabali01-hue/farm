@@ -1384,7 +1384,7 @@ async function collectAnimalProduct(request, env, actor, animalId) {
 async function routeAPI(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
-  if (path === '/api/health' && request.method === 'GET') return json({ ok: true, service: 'telegram-farm-simulator', version: '2.1.15', time: now() });
+  if (path === '/api/health' && request.method === 'GET') return json({ ok: true, service: 'telegram-farm-simulator', version: '2.1.16', time: now() });
   if (path === '/api/auth/telegram' && request.method === 'POST') return authTelegram(request, env);
   if (path === '/api/auth/dev' && request.method === 'POST') return authDev(request, env);
   if (path === '/telegram/webhook' && request.method === 'POST') return handleTelegramWebhook(request, env);
