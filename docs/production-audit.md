@@ -95,3 +95,11 @@
 - **Flags preserved:** `P2P_STAGING_ENABLED=false`; `STARS_SALES_ENABLED=false`. Existing D1 binding, compatibility settings, and existing secret names remain present.
 - **Not yet smoke-tested:** player-authenticated gameplay endpoints and Telegram login/webhook. The production Worker still has no `TELEGRAM_BOT_TOKEN`, and `admin_users` has no OWNER row. No player account was created for testing.
 - **Public HTTP direct checks:** Cloudflare connector egress blocks direct requests to the `workers.dev` host; therefore this audit relies on deployment routing, D1 checks, and Cloudflare Observability data rather than claiming an HTTP smoke test against version 24.
+
+## P2P dispute safety gate — follow-up audit
+
+- Deep inspection found that P2P order settlement transfers buyer coins, seller proceeds, and the item atomically at purchase time. The current `adminResolveDispute()` only changes dispute status and writes an audit record; it does not reverse item or coin settlement.
+- Therefore `p2p_dispute_resolution_ready=true` is not supportable yet. The admin config endpoint now rejects attempts to mark it ready, even for OWNER.
+- Admin resolution actions `RESOLVED_BUYER` and `RESOLVED_SELLER` are rejected until reversible settlement is implemented and tested. `REJECTED` remains available for a dispute that is dismissed without reversing settlement.
+- The P2P public gate requires dispute readiness, so this defect keeps public P2P fail-closed. Production flags remain OFF.
+- Added endpoint-level unit tests using a database stub that proves these blocked decisions do not write to D1.
