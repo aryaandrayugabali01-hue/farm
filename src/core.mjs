@@ -33,6 +33,20 @@ export function getCropState(plot,crop,nowSeconds=Math.floor(Date.now()/1000)){
  return {stage,progress:progress>=1?100:Math.min(99,Math.floor(progress*100)),moisture,condition,canHarvest:progress>=1&&condition!=='WITHERED',secondsToReady:Math.max(0,Math.ceil(etaSeconds)),growthSeconds,readyAt};
 }
 
+export function isP2PPublicReady({
+  requested = false,
+  policyApproved = false,
+  moderationReady = false,
+  disputeResolutionReady = false,
+  emergencyPaused = false,
+} = {}) {
+  return requested === true
+    && policyApproved === true
+    && moderationReady === true
+    && disputeResolutionReady === true
+    && emergencyPaused !== true;
+}
+
 export function calculateP2PTax(grossCoins, taxBps = 500) {
   const gross = Math.max(0, Math.floor(Number(grossCoins) || 0));
   const bps = clamp(Math.floor(Number(taxBps) || 0), 0, 10_000);
