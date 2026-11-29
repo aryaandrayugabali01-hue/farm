@@ -116,3 +116,18 @@
 - The Telegram auth route now returns HTTP 503 when `TELEGRAM_BOT_TOKEN` or a sufficiently long `SESSION_SECRET` is not configured.
 - Invalid, expired, or malformed Telegram `initData` now returns HTTP 401 instead of being misreported as HTTP 500.
 - Added Worker-handler integration tests for health version reporting and these authentication response cases.
+
+## Final production deployment — 2026-11-29
+
+- **Application:** `2.1.18`
+- **Cloudflare Worker version:** `25` (`5d681992-c38c-46d0-ab5d-45e83ad30a3a`)
+- **Deployment:** `c43e8454-f5c9-42f8-a990-41e97812b8c5`
+- **Traffic:** 100% version 25.
+- **Source commit:** `16424d66c9c54b8c59ff2dd6b235a0b99fca17c5` contains the deployed six modules.
+- **CI:** run `46239677315` passed. 26 tests passed, 0 failed; syntax and migrations 0001–0003 passed locally.
+- **New auth HTTP semantics:** missing `TELEGRAM_BOT_TOKEN` or weak session secret returns HTTP 503; invalid/expired Telegram initData returns HTTP 401. The Worker route tests cover both cases and the health endpoint.
+- **Rate-limit storage:** `api_rate_limits` and its cleanup index exist in production D1; table is empty after successful SQL behavior test.
+- **P2P dispute controls:** admin cannot set dispute readiness true; buyer/seller-win decisions return HTTP 409 until settlement reversal exists. Public gate therefore remains closed.
+- **Database after deployment:** 0 users, 0 admins, 0 economy overrides, 15 Official Market catalog rows and 15 stock rows; rate-limit table empty. No player or coin data created/changed by this release.
+- **Configuration preserved:** D1 binding and compatibility settings present; secret names still only `OWNER_TELEGRAM_IDS`, `SESSION_SECRET`, and `TELEGRAM_WEBHOOK_SECRET`; `TELEGRAM_BOT_TOKEN` still missing. `P2P_STAGING_ENABLED=false` and `STARS_SALES_ENABLED=false`.
+- **Observability:** last sampled query around deployment returned zero Worker error events. The connector cannot reach the workers.dev hostname for direct external fetch, so live HTTP smoke testing is not claimed.
