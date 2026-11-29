@@ -47,3 +47,5 @@
 - Admin dashboard now reports dispute-resolution readiness and the configured 5% default P2P tax separately.
 - A dedicated unit test covers each fail-closed condition.
 - Production D1 currently has no P2P users/listings/orders, and `P2P_STAGING_ENABLED=false`; this fix does not open P2P or change player balances.
+
+- This production patch is versioned as application `2.1.16` and will be deployed only after CI passes.
