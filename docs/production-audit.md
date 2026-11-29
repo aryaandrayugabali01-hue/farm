@@ -148,3 +148,16 @@
 - Bootstrap now passes the runtime environment into the response and includes `stagingEnabled`; the Mini App can distinguish explicitly enabled staging from the public P2P gate.
 - P2P escrow settlement writes seller gross ledger balance immediately after the gross credit, and the tax sink ledger records the post-tax balance. A new integration assertion checks the correct balance-after values.
 - The 15-minute scheduled settlement loop isolates order failures: an invalid escrow/order logs an error and is retried later without blocking other due orders. D1 batch assertions preserve rollback for each affected order.
+
+## Production deployment — V2.1.19 / Worker version 26
+
+- GitHub commit with deployed source: `a1b02da5126da9b104dbefa4b1fca74b169de7b4`.
+- CI run: `46241043113` — success; 30 tests passed, 0 failed; syntax checks passed; D1 migrations `0001` through `0004` passed on the local CI database.
+- Cloudflare Worker version: `7ffa7755-3089-406f-935a-b38416f79ff3` (version number `26`).
+- Active deployment: `b921b274-e17d-4f8b-b03e-25bbfd366261`; 100% traffic routed to version 26.
+- D1 Time Travel bookmark immediately before migration 0004: `00000054-00000000-00005132-a1261fc0f671291c4edca155b0995ca1`.
+- Production D1 schema now includes `p2p_orders.tax_bps`, `p2p_orders.settles_at`, and `idx_p2p_orders_pending_settlement`.
+- Live data after migration/deploy: 0 users, admins, wallets, coin/inventory ledger rows, P2P listings/orders/escrows/disputes, Stars orders/transactions, and economy config overrides. Official Market catalog and stock seed rows remain present.
+- D1 binding, compatibility date/flags and existing secret names preserved. `P2P_STAGING_ENABLED=false`, `STARS_SALES_ENABLED=false`.
+- Last post-deploy Observability check: 0 active issues and 0 error events in sampled period. Direct HTTP smoke test against `workers.dev` is unavailable from connector egress; no claim of authenticated live gameplay is made.
+- Telegram integration remains blocked: `TELEGRAM_BOT_TOKEN` is absent, `admin_users` is empty, and support contact is still placeholder.
