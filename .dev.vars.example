@@ -1,0 +1,8 @@
+# Local development only. Copy to .dev.vars and replace placeholders.
+# Never commit .dev.vars or production secret values.
+TELEGRAM_BOT_TOKEN=123456:replace_with_real_bot_token
+TELEGRAM_WEBHOOK_SECRET=replace_with_long_random_secret
+SESSION_SECRET=replace_with_at_least_32_random_bytes
+OWNER_TELEGRAM_IDS=replace_with_numeric_telegram_owner_id
+# Optional development identity. Leave empty unless a local test explicitly needs it.
+DEMO_TELEGRAM_ID=
