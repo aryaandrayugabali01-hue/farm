@@ -238,7 +238,10 @@ async function bootstrap(db, actor) {
     story = { arc_id: storyState.current_arc_id, event_id: storyState.current_event_id, title: storyState.title, body: storyState.body, npc: storyState.npc_name, npc_id: storyState.npc_id, choices, state, signature: deterministicStoryChoice(storyState.story_seed, storyState.current_event_id || 'none', state) };
   }
   const catalog = await all(db, "SELECT c.item_id,c.display_name,c.sell_price,c.buyback_price,c.status,c.per_player_limit,c.period_seconds,s.stock_qty,s.daily_buyback_budget,b.price_per_unit,b.remaining_budget,b.remaining_quota FROM official_market_catalog c LEFT JOIN official_market_stock s ON s.item_id=c.item_id LEFT JOIN official_market_buyback_rules b ON b.item_id=c.item_id WHERE c.status<>'UNAVAILABLE' ORDER BY c.display_name");
-  const p2pListings = await all(db, "SELECT l.id,l.seller_user_id,l.item_id,i.name AS item_name,l.quantity,l.remaining_quantity,l.unit_price,l.expires_at,u.display_name AS seller_name FROM p2p_listings l JOIN item_catalog i ON i.item_id=l.item_id JOIN user_profiles u ON u.user_id=l.seller_user_id WHERE l.status='ACTIVE' AND l.expires_at>? AND NOT EXISTS (SELECT 1 FROM player_safety_controls ps WHERE ps.owner_user_id=? AND ps.target_user_id=l.seller_user_id AND ps.action='BLOCK') ORDER BY l.created_at DESC LIMIT 20", timestamp, actor.id);
+  const [p2pListings,p2pOrders] = await Promise.all([
+    all(db, "SELECT l.id,l.seller_user_id,l.item_id,i.name AS item_name,l.quantity,l.remaining_quantity,l.unit_price,l.expires_at,u.display_name AS seller_name FROM p2p_listings l JOIN item_catalog i ON i.item_id=l.item_id JOIN user_profiles u ON u.user_id=l.seller_user_id WHERE l.status='ACTIVE' AND l.expires_at>? AND NOT EXISTS (SELECT 1 FROM player_safety_controls ps WHERE ps.owner_user_id=? AND ps.target_user_id=l.seller_user_id AND ps.action='BLOCK') ORDER BY l.created_at DESC LIMIT 20", timestamp, actor.id),
+    all(db, "SELECT o.id,o.listing_id,o.buyer_user_id,o.seller_user_id,o.item_id,i.name AS item_name,o.quantity,o.gross_coins,o.tax_coins,o.net_coins,o.status,o.created_at,o.settles_at,o.settled_at,d.status AS dispute_status FROM p2p_orders o JOIN item_catalog i ON i.item_id=o.item_id LEFT JOIN p2p_disputes d ON d.order_id=o.id WHERE o.buyer_user_id=? OR o.seller_user_id=? ORDER BY o.created_at DESC LIMIT 20", actor.id, actor.id),
+  ]);
   const p2pEnabled = await isP2PPublicEnabled(db);
   const adminRole = actor.role;
   const level = calcLevel(progress?.xp || 0);
@@ -251,7 +254,7 @@ async function bootstrap(db, actor) {
       animalCatalog,
     },
     story, relationships, quests, world, officialMarket: catalog,
-    p2p: { listings: p2pListings, publicEnabled: p2pEnabled, stagingNotice: !p2pEnabled },
+    p2p: { listings: p2pListings, orders: p2pOrders, publicEnabled: p2pEnabled, stagingNotice: !p2pEnabled },
     serverTime: timestamp, admin: { role: adminRole, allowed: adminRole !== 'PLAYER' },
     settings: { quality: 'BALANCED', reduceMotion: false, disableParallax: false, silent: false },
   };
@@ -491,6 +494,129 @@ async function createP2PListing(request, env, actor) {
   return json(result);
 }
 
+const P2P_DEFAULT_SETTLEMENT_HOLD_SECONDS = 86_400;
+
+async function getP2PSettlementHoldSeconds(db) {
+  const configured = Number(await getConfig(db, 'p2p_settlement_hold_seconds', P2P_DEFAULT_SETTLEMENT_HOLD_SECONDS));
+  if (!Number.isSafeInteger(configured) || configured < 3_600 || configured > 604_800) return P2P_DEFAULT_SETTLEMENT_HOLD_SECONDS;
+  return configured;
+}
+
+async function settleP2POrder(db, orderId, timestamp = now(), expectedStatus = 'PENDING', extraStatements = []) {
+  if (!['PENDING','DISPUTED'].includes(expectedStatus)) throw new TypeError('Unsupported P2P order status for settlement.');
+  const order = await one(db, 'SELECT * FROM p2p_orders WHERE id=? AND status=?', orderId, expectedStatus);
+  if (!order) throw new HttpError(409, 'Order tidak lagi menunggu settlement.');
+  if (order.buyer_user_id === order.seller_user_id) throw new HttpError(409, 'Order P2P tidak boleh memperdagangkan akun yang sama.');
+
+  const escrowStatus = expectedStatus === 'DISPUTED' ? 'FROZEN' : 'LOCKED';
+  const [itemEscrow, coinEscrow] = await Promise.all([
+    one(db, "SELECT * FROM p2p_escrows WHERE order_id=? AND asset_type='ITEM' AND status=?", orderId, escrowStatus),
+    one(db, "SELECT * FROM p2p_escrows WHERE order_id=? AND asset_type='COIN' AND status=?", orderId, escrowStatus),
+  ]);
+  if (!itemEscrow || !coinEscrow
+      || itemEscrow.owner_user_id !== order.seller_user_id
+      || itemEscrow.item_id !== order.item_id
+      || Number(itemEscrow.quantity) !== Number(order.quantity)
+      || coinEscrow.owner_user_id !== order.buyer_user_id
+      || Number(coinEscrow.coin_amount) !== Number(order.gross_coins)) {
+    throw new HttpError(409, 'Data escrow order tidak lengkap atau tidak cocok. Settlement ditahan untuk pemeriksaan admin.');
+  }
+
+  const split = calculateP2PTax(order.gross_coins, order.tax_bps);
+  if (split.tax !== Number(order.tax_coins) || split.net !== Number(order.net_coins)) {
+    throw new HttpError(409, 'Nilai pajak atau settlement order tidak cocok dengan catatan awal.');
+  }
+
+  const gross = Number(order.gross_coins);
+  const tax = Number(order.tax_coins);
+  const net = Number(order.net_coins);
+  const quantity = Number(order.quantity);
+  const transactionId = uid();
+  const operationKey = `p2p-settle:${orderId}`;
+  const statements = [
+    stmt(db, 'UPDATE wallets SET coins=coins-?,reserved_coins=reserved_coins-?,updated_at=? WHERE user_id=? AND coins>=? AND reserved_coins>=?', gross, gross, timestamp, order.buyer_user_id, gross, gross),
+    assertion(db, `${operationKey}:buyer-wallet`),
+    stmt(db, 'UPDATE wallets SET coins=coins+?,updated_at=? WHERE user_id=?', gross, timestamp, order.seller_user_id),
+    assertion(db, `${operationKey}:seller-gross`),
+  ];
+  if (tax > 0) {
+    statements.push(
+      stmt(db, 'UPDATE wallets SET coins=coins-?,updated_at=? WHERE user_id=? AND coins>=?', tax, timestamp, order.seller_user_id, tax),
+      assertion(db, `${operationKey}:tax-sink`),
+    );
+  }
+  statements.push(
+    stmt(db, "UPDATE p2p_orders SET status='SETTLED',settled_at=? WHERE id=? AND status=?", timestamp, orderId, expectedStatus),
+    assertion(db, `${operationKey}:order`),
+    stmt(db, "UPDATE p2p_escrows SET status='SETTLED',updated_at=? WHERE id=? AND order_id=? AND asset_type='ITEM' AND status=? AND quantity=?", timestamp, itemEscrow.id, orderId, escrowStatus, quantity),
+    assertion(db, `${operationKey}:item-escrow`),
+    stmt(db, "UPDATE p2p_escrows SET status='SETTLED',updated_at=? WHERE id=? AND order_id=? AND asset_type='COIN' AND status=? AND coin_amount=?", timestamp, coinEscrow.id, orderId, escrowStatus, gross),
+    assertion(db, `${operationKey}:coin-escrow`),
+    stmt(db, 'INSERT INTO inventory(user_id,item_id,quantity,updated_at) VALUES (?,?,?,?) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+excluded.quantity,updated_at=excluded.updated_at', order.buyer_user_id, order.item_id, quantity, timestamp),
+    stmt(db, "INSERT INTO inventory_ledger(id,transaction_id,user_id,item_id,delta,quantity_after,reason,source_id,idempotency_key,created_at) SELECT ?,?,?,?,?,quantity,'P2P_PURCHASE',?,?,? FROM inventory WHERE user_id=? AND item_id=?", uid(), transactionId, order.buyer_user_id, order.item_id, quantity, orderId, `${operationKey}:inventory`, timestamp, order.buyer_user_id, order.item_id),
+    stmt(db, "INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins,'P2P_PURCHASE','P2P',?,?,? FROM wallets WHERE user_id=?", uid(), transactionId, order.buyer_user_id, -gross, orderId, `${operationKey}:buyer-coins`, timestamp, order.buyer_user_id),
+    stmt(db, "INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins+?,'P2P_SALE_GROSS','P2P',?,?,? FROM wallets WHERE user_id=?", uid(), transactionId, order.seller_user_id, gross, tax, orderId, `${operationKey}:seller-gross-ledger`, timestamp, order.seller_user_id),
+  );
+  if (tax > 0) {
+    statements.push(
+      stmt(db, "INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins,'P2P_TAX_SINK','P2P',?,?,? FROM wallets WHERE user_id=?", uid(), transactionId, order.seller_user_id, -tax, orderId, `${operationKey}:seller-tax-ledger`, timestamp, order.seller_user_id),
+    );
+  }
+  statements.push(
+    stmt(db, 'INSERT INTO p2p_transactions(id,order_id,listing_id,buyer_user_id,seller_user_id,item_id,quantity,gross_coins,tax_coins,net_coins,tax_bps,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', uid(), orderId, order.listing_id, order.buyer_user_id, order.seller_user_id, order.item_id, quantity, gross, tax, net, Number(order.tax_bps), timestamp),
+    stmt(db, "INSERT INTO market_price_history(id,item_id,market_type,unit_price,quantity,transaction_id,created_at) VALUES (?,?,'P2P',?,?,?,?)", uid(), order.item_id, gross / quantity, quantity, transactionId, timestamp),
+    ...extraStatements,
+    stmt(db, 'DELETE FROM tx_assertions WHERE id LIKE ?', `${operationKey}%`),
+  );
+  await db.batch(statements);
+  return { ok: true, orderId, status: 'SETTLED', grossCoins: gross, taxCoins: tax, netCoins: net, itemId: order.item_id, quantity, transactionId, settledAt: timestamp };
+}
+
+async function refundDisputedP2POrder(db, orderId, timestamp, extraStatements = []) {
+  const order = await one(db, "SELECT * FROM p2p_orders WHERE id=? AND status='DISPUTED'", orderId);
+  if (!order) throw new HttpError(409, 'Order sengketa tidak lagi aktif.');
+  const [itemEscrow, coinEscrow] = await Promise.all([
+    one(db, "SELECT * FROM p2p_escrows WHERE order_id=? AND asset_type='ITEM' AND status='FROZEN'", orderId),
+    one(db, "SELECT * FROM p2p_escrows WHERE order_id=? AND asset_type='COIN' AND status='FROZEN'", orderId),
+  ]);
+  const quantity = Number(order.quantity);
+  const gross = Number(order.gross_coins);
+  if (!itemEscrow || !coinEscrow
+      || itemEscrow.owner_user_id !== order.seller_user_id
+      || itemEscrow.item_id !== order.item_id
+      || Number(itemEscrow.quantity) !== quantity
+      || coinEscrow.owner_user_id !== order.buyer_user_id
+      || Number(coinEscrow.coin_amount) !== gross) {
+    throw new HttpError(409, 'Escrow sengketa tidak cocok. Refund ditahan untuk pemeriksaan admin.');
+  }
+  const operationKey = `p2p-refund:${orderId}`;
+  await db.batch([
+    stmt(db, 'UPDATE wallets SET reserved_coins=reserved_coins-?,updated_at=? WHERE user_id=? AND reserved_coins>=?', gross, timestamp, order.buyer_user_id, gross),
+    assertion(db, `${operationKey}:buyer-reserved`),
+    stmt(db, 'INSERT INTO inventory(user_id,item_id,quantity,updated_at) VALUES (?,?,?,?) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+excluded.quantity,updated_at=excluded.updated_at', order.seller_user_id, order.item_id, quantity, timestamp),
+    stmt(db, "UPDATE p2p_orders SET status='CANCELLED',settled_at=? WHERE id=? AND status='DISPUTED'", timestamp, orderId),
+    assertion(db, `${operationKey}:order`),
+    stmt(db, "UPDATE p2p_escrows SET status='RELEASED',updated_at=? WHERE id=? AND order_id=? AND asset_type='ITEM' AND status='FROZEN' AND quantity=?", timestamp, itemEscrow.id, orderId, quantity),
+    assertion(db, `${operationKey}:item-escrow`),
+    stmt(db, "UPDATE p2p_escrows SET status='RELEASED',updated_at=? WHERE id=? AND order_id=? AND asset_type='COIN' AND status='FROZEN' AND coin_amount=?", timestamp, coinEscrow.id, orderId, gross),
+    assertion(db, `${operationKey}:coin-escrow`),
+    stmt(db, "INSERT INTO inventory_ledger(id,transaction_id,user_id,item_id,delta,quantity_after,reason,source_id,idempotency_key,created_at) SELECT ?,?,?,?,?,quantity,'P2P_DISPUTE_REFUND',?,?,? FROM inventory WHERE user_id=? AND item_id=?", uid(), operationKey, order.seller_user_id, order.item_id, quantity, orderId, `${operationKey}:inventory`, timestamp, order.seller_user_id, order.item_id),
+    ...extraStatements,
+    stmt(db, 'DELETE FROM tx_assertions WHERE id LIKE ?', `${operationKey}%`),
+  ]);
+  return { ok: true, orderId, status: 'CANCELLED', refundedCoins: gross, returnedItemId: order.item_id, returnedQuantity: quantity };
+}
+
+async function settlePendingP2POrders(db, timestamp) {
+  const due = await all(db, "SELECT id FROM p2p_orders WHERE status='PENDING' AND settles_at<=? ORDER BY settles_at ASC LIMIT 100", timestamp);
+  let settled = 0;
+  for (const order of due) {
+    await settleP2POrder(db, order.id, timestamp, 'PENDING');
+    settled += 1;
+  }
+  return { settled };
+}
+
 async function buyP2PListing(request, env, actor, listingId) {
   await requireP2PAccess(env.DB, env);
   const body = await bodyJSON(request);
@@ -499,43 +625,37 @@ async function buyP2PListing(request, env, actor, listingId) {
   if (action.cached) return json(action.cached);
   const listing = await one(env.DB, "SELECT l.*,i.name AS item_name,i.tradable,i.premium FROM p2p_listings l JOIN item_catalog i ON i.item_id=l.item_id WHERE l.id=?", listingId);
   if (!listing) throw new HttpError(404, 'Listing tidak ditemukan.');
-  if (listing.status !== 'ACTIVE' || Number(listing.expires_at) <= now()) throw new HttpError(409, 'Listing sudah tidak tersedia.');
+  const timestamp = now();
+  if (listing.status !== 'ACTIVE' || Number(listing.expires_at) <= timestamp) throw new HttpError(409, 'Listing sudah tidak tersedia.');
   if (listing.seller_user_id === actor.id) throw new HttpError(400, 'Kamu tidak dapat membeli listing milik sendiri.');
   if (Number(listing.tradable) !== 1 || Number(listing.premium) === 1) throw new HttpError(400, 'Item tidak memenuhi aturan perdagangan P2P.');
   if (Number(listing.remaining_quantity) < quantity) throw new HttpError(409, 'Jumlah item tersisa tidak mencukupi.');
   const gross = Number(listing.unit_price) * quantity;
   if (!Number.isSafeInteger(gross) || gross < 1) throw new HttpError(400, 'Nilai order tidak valid.');
-  const taxBps = await getConfig(env.DB, 'p2p_tax_bps', 500);
+  const taxBps = Number(await getConfig(env.DB, 'p2p_tax_bps', 500));
   const { tax, net } = calculateP2PTax(gross, taxBps);
-  const timestamp = now();
+  const holdSeconds = await getP2PSettlementHoldSeconds(env.DB);
   const orderId = uid();
-  const transactionId = uid();
-  const result = { ok: true, orderId, listingId, itemId: listing.item_id, itemName: listing.item_name, quantity, grossCoins: gross, taxCoins: tax, netCoins: net, taxBps };
+  const settlesAt = timestamp + holdSeconds;
+  const result = {
+    ok: true, orderId, listingId, itemId: listing.item_id, itemName: listing.item_name,
+    quantity, grossCoins: gross, taxCoins: tax, netCoins: net, taxBps,
+    status: 'PENDING', settlesAt,
+  };
   await env.DB.batch([
     stmt(env.DB, 'UPDATE wallets SET reserved_coins=reserved_coins+?,updated_at=? WHERE user_id=? AND coins-reserved_coins>=?', gross, timestamp, actor.id, gross),
     assertion(env.DB, `${action.key}:buyer-reserve`),
-    stmt(env.DB, "UPDATE p2p_listings SET remaining_quantity=remaining_quantity-?,status=CASE WHEN remaining_quantity-?=0 THEN 'SOLD' ELSE 'ACTIVE' END,updated_at=? WHERE id=? AND status='ACTIVE' AND remaining_quantity>=?", quantity, quantity, timestamp, listingId, quantity),
+    stmt(env.DB, "UPDATE p2p_listings SET remaining_quantity=remaining_quantity-?,status=CASE WHEN remaining_quantity-?=0 THEN 'SOLD' ELSE 'ACTIVE' END,updated_at=? WHERE id=? AND status='ACTIVE' AND expires_at>? AND remaining_quantity>=?", quantity, quantity, timestamp, listingId, timestamp, quantity),
     assertion(env.DB, `${action.key}:listing`),
-    stmt(env.DB, 'UPDATE wallets SET coins=coins-?,reserved_coins=reserved_coins-?,updated_at=? WHERE user_id=? AND reserved_coins>=?', gross, gross, timestamp, actor.id, gross),
-    assertion(env.DB, `${action.key}:buyer-settle`),
-    stmt(env.DB, 'UPDATE wallets SET coins=coins+?,updated_at=? WHERE user_id=?', gross, timestamp, listing.seller_user_id),
-    assertion(env.DB, `${action.key}:seller-gross`),
-    stmt(env.DB, 'UPDATE wallets SET coins=coins-?,updated_at=? WHERE user_id=? AND coins>=?', tax, timestamp, listing.seller_user_id, tax),
-    assertion(env.DB, `${action.key}:tax-sink`),
-    stmt(env.DB, 'INSERT INTO inventory(user_id,item_id,quantity,updated_at) VALUES (?,?,?,?) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+excluded.quantity,updated_at=excluded.updated_at', actor.id, listing.item_id, quantity, timestamp),
-    stmt(env.DB, "INSERT INTO p2p_orders(id,listing_id,buyer_user_id,seller_user_id,item_id,quantity,gross_coins,tax_coins,net_coins,status,idempotency_key,created_at,settled_at) VALUES (?,?,?,?,?,?,?,?,?,'SETTLED',?,?,?)", orderId, listingId, actor.id, listing.seller_user_id, listing.item_id, quantity, gross, tax, net, action.key, timestamp, timestamp),
-    stmt(env.DB, 'INSERT INTO p2p_transactions(id,order_id,listing_id,buyer_user_id,seller_user_id,item_id,quantity,gross_coins,tax_coins,net_coins,tax_bps,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', transactionId, orderId, listingId, actor.id, listing.seller_user_id, listing.item_id, quantity, gross, tax, net, taxBps, timestamp),
-    stmt(env.DB, "INSERT INTO p2p_escrows(id,listing_id,order_id,owner_user_id,asset_type,quantity,coin_amount,status,created_at,updated_at) VALUES (?,?,?,?,'COIN',0,?,'SETTLED',?,?)", uid(), listingId, orderId, actor.id, gross, timestamp, timestamp),
-    stmt(env.DB, "UPDATE p2p_escrows SET quantity=(SELECT remaining_quantity FROM p2p_listings WHERE id=?),status=CASE WHEN (SELECT remaining_quantity FROM p2p_listings WHERE id=?)=0 THEN 'SETTLED' ELSE 'LOCKED' END,updated_at=? WHERE listing_id=? AND asset_type='ITEM'", listingId, listingId, timestamp, listingId),
-    stmt(env.DB, 'INSERT INTO inventory_ledger(id,transaction_id,user_id,item_id,delta,quantity_after,reason,source_id,idempotency_key,created_at) SELECT ?,?,?,?,?,quantity,\'P2P_PURCHASE\',?,?,? FROM inventory WHERE user_id=? AND item_id=?', uid(), transactionId, actor.id, listing.item_id, quantity, orderId, `${action.key}:inv`, timestamp, actor.id, listing.item_id),
-    stmt(env.DB, 'INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins,\'P2P_PURCHASE\',\'P2P\',?,?,? FROM wallets WHERE user_id=?', uid(), transactionId, actor.id, -gross, orderId, `${action.key}:buyer-coin`, timestamp, actor.id),
-    stmt(env.DB, 'INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins+?,\'P2P_SALE_GROSS\',\'P2P\',?,?,? FROM wallets WHERE user_id=?', uid(), transactionId, listing.seller_user_id, gross, tax, orderId, `${action.key}:seller-gross-ledger`, timestamp, listing.seller_user_id),
-    stmt(env.DB, 'INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins,\'P2P_TAX_SINK\',\'P2P\',?,?,? FROM wallets WHERE user_id=?', uid(), transactionId, listing.seller_user_id, -tax, orderId, `${action.key}:seller-tax-ledger`, timestamp, listing.seller_user_id),
-    stmt(env.DB, 'INSERT INTO market_price_history(id,item_id,market_type,unit_price,quantity,transaction_id,created_at) VALUES (?,?,\'P2P\',?,?,?,?)', uid(), listing.item_id, listing.unit_price, quantity, transactionId, timestamp),
+    stmt(env.DB, "UPDATE p2p_escrows SET quantity=quantity-?,status=CASE WHEN quantity-?=0 THEN 'SETTLED' ELSE 'LOCKED' END,updated_at=? WHERE listing_id=? AND order_id IS NULL AND asset_type='ITEM' AND item_id=? AND status='LOCKED' AND quantity>=?", quantity, quantity, timestamp, listingId, listing.item_id, quantity),
+    assertion(env.DB, `${action.key}:listing-escrow`),
+    stmt(env.DB, "INSERT INTO p2p_orders(id,listing_id,buyer_user_id,seller_user_id,item_id,quantity,gross_coins,tax_coins,net_coins,tax_bps,settles_at,status,idempotency_key,created_at,settled_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'PENDING',?,?,NULL)", orderId, listingId, actor.id, listing.seller_user_id, listing.item_id, quantity, gross, tax, net, taxBps, settlesAt, action.key, timestamp),
+    stmt(env.DB, "INSERT INTO p2p_escrows(id,listing_id,order_id,owner_user_id,asset_type,item_id,quantity,coin_amount,status,created_at,updated_at) VALUES (?,?,?,?,'ITEM',?,?,0,'LOCKED',?,?)", uid(), listingId, orderId, listing.seller_user_id, listing.item_id, quantity, timestamp, timestamp),
+    stmt(env.DB, "INSERT INTO p2p_escrows(id,listing_id,order_id,owner_user_id,asset_type,item_id,quantity,coin_amount,status,created_at,updated_at) VALUES (?,?,?,?,'COIN',NULL,0,?,'LOCKED',?,?)", uid(), listingId, orderId, actor.id, gross, timestamp, timestamp),
     stmt(env.DB, 'INSERT INTO idempotency_records(idempotency_key,user_id,action_type,response_json,created_at) VALUES (?,?,?,?,?)', action.key, actor.id, 'P2P_BUY', JSON.stringify(result), timestamp),
     stmt(env.DB, 'DELETE FROM tx_assertions WHERE id LIKE ?', `${action.key}%`),
   ]);
-  await logEvent(env.DB, actor.id, 'p2p_purchase', { listingId, quantity, gross, tax });
+  await logEvent(env.DB, actor.id, 'p2p_purchase_reserved', { listingId, orderId, quantity, gross, tax, settlesAt });
   return json(result);
 }
 
@@ -552,7 +672,7 @@ async function cancelP2PListing(request, env, actor, listingId) {
     stmt(env.DB, "UPDATE p2p_listings SET status='CANCELLED',remaining_quantity=0,updated_at=? WHERE id=? AND seller_user_id=? AND status='ACTIVE'", timestamp, listingId, actor.id),
     assertion(env.DB, `${action.key}:listing`),
     stmt(env.DB, 'INSERT INTO inventory(user_id,item_id,quantity,updated_at) VALUES (?,?,?,?) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+excluded.quantity,updated_at=excluded.updated_at', actor.id, listing.item_id, qty, timestamp),
-    stmt(env.DB, "UPDATE p2p_escrows SET status='RELEASED',quantity=0,updated_at=? WHERE listing_id=? AND asset_type='ITEM'", timestamp, listingId),
+    stmt(env.DB, "UPDATE p2p_escrows SET status='RELEASED',quantity=0,updated_at=? WHERE listing_id=? AND order_id IS NULL AND asset_type='ITEM' AND status='LOCKED'", timestamp, listingId),
     stmt(env.DB, 'INSERT INTO inventory_ledger(id,transaction_id,user_id,item_id,delta,quantity_after,reason,source_id,idempotency_key,created_at) SELECT ?,?,?,?,?,quantity,\'P2P_ESCROW_RELEASE\',?,?,? FROM inventory WHERE user_id=? AND item_id=?', uid(), action.key, actor.id, listing.item_id, qty, listingId, `${action.key}:inv`, timestamp, actor.id, listing.item_id),
     stmt(env.DB, 'INSERT INTO idempotency_records(idempotency_key,user_id,action_type,response_json,created_at) VALUES (?,?,?,?,?)', action.key, actor.id, 'P2P_CANCEL', JSON.stringify(result), timestamp),
     stmt(env.DB, 'DELETE FROM tx_assertions WHERE id LIKE ?', `${action.key}%`),
@@ -999,7 +1119,7 @@ async function adminSummary(db) {
     one(db, "SELECT COUNT(*) AS count FROM p2p_disputes WHERE status IN ('OPEN','UNDER_REVIEW')"),
     one(db, "SELECT COUNT(*) AS count FROM p2p_listings WHERE status='ACTIVE'"),
     one(db, "SELECT COUNT(*) AS count FROM fraud_signals WHERE status='OPEN'"),
-    Promise.all([['official_market_paused',false],['p2p_public_enabled',false],['p2p_policy_approved',false],['p2p_moderation_ready',false],['p2p_dispute_resolution_ready',false],['p2p_emergency_paused',false],['p2p_tax_bps',500]].map(async ([key,fallback]) => [key, await getConfig(db, key, fallback)])),
+    Promise.all([['official_market_paused',false],['p2p_public_enabled',false],['p2p_policy_approved',false],['p2p_moderation_ready',false],['p2p_dispute_resolution_ready',false],['p2p_emergency_paused',false],['p2p_tax_bps',500],['p2p_settlement_hold_seconds',P2P_DEFAULT_SETTLEMENT_HOLD_SECONDS]].map(async ([key,fallback]) => [key, await getConfig(db, key, fallback)])),
     all(db, 'SELECT COALESCE(SUM(amount_minor),0) AS amount_minor, currency FROM operating_expenses GROUP BY currency'),
     all(db, 'SELECT currency,COALESCE(SUM(net_amount_minor),0) AS net_proceeds_minor,COALESCE(SUM(gross_stars),0) AS reported_gross_stars,COUNT(*) AS reports FROM stars_payout_reports GROUP BY currency'),
   ]);
@@ -1050,13 +1170,13 @@ async function adminControlUpdate(request, env, actor) {
   const body = await bodyJSON(request);
   const key = requireText(body.key, 'key', 80);
   const reason = requireReason(body.reason);
-  const permitted = new Set(['official_market_paused','p2p_public_enabled','p2p_policy_approved','p2p_moderation_ready','p2p_dispute_resolution_ready','p2p_emergency_paused','p2p_tax_bps']);
+  const permitted = new Set(['official_market_paused','p2p_public_enabled','p2p_policy_approved','p2p_moderation_ready','p2p_dispute_resolution_ready','p2p_emergency_paused','p2p_tax_bps','p2p_settlement_hold_seconds']);
   if (!permitted.has(key)) throw new HttpError(400, 'Konfigurasi ini tidak dapat diubah melalui endpoint ini.');
   if (key === 'p2p_policy_approved' || key === 'p2p_moderation_ready' || key === 'p2p_dispute_resolution_ready') requireRole(actor, ['OWNER']);
   let value = body.value;
   if (key === 'p2p_tax_bps') value = requireInt(value, 'value', 0, 1000);
+  else if (key === 'p2p_settlement_hold_seconds') value = requireInt(value, 'value', 3600, 604800);
   else if (typeof value !== 'boolean') throw new HttpError(400, 'value harus berupa boolean.');
-  if (key === 'p2p_dispute_resolution_ready' && value === true) throw new HttpError(409, 'P2P belum mendukung settlement reversal yang diperlukan untuk menyelesaikan sengketa. Kesiapan sengketa tetap OFF.');
   const requested = key === 'p2p_public_enabled' ? value : await getConfig(env.DB, 'p2p_public_enabled', false);
   const policy = key === 'p2p_policy_approved' ? value : await getConfig(env.DB, 'p2p_policy_approved', false);
   const moderation = key === 'p2p_moderation_ready' ? value : await getConfig(env.DB, 'p2p_moderation_ready', false);
@@ -1276,13 +1396,24 @@ async function openDispute(request, env, actor, orderId) {
   const reason = requireReason(body.reason);
   const order = await one(env.DB, 'SELECT * FROM p2p_orders WHERE id=? AND (buyer_user_id=? OR seller_user_id=?)', orderId, actor.id, actor.id);
   if (!order) throw new HttpError(404, 'Order tidak ditemukan.');
-  if (order.status !== 'SETTLED') throw new HttpError(409, 'Sengketa hanya dapat dibuat untuk order yang sudah settlement.');
+  if (order.status !== 'PENDING') throw new HttpError(409, 'Sengketa hanya dapat dibuka selama koin dan barang masih tertahan di escrow.');
+  const existing = await one(env.DB, "SELECT id FROM p2p_disputes WHERE order_id=? AND status IN ('OPEN','UNDER_REVIEW')", orderId);
+  if (existing) throw new HttpError(409, 'Sengketa untuk order ini sudah dibuka.');
   const disputeId = uid();
+  const timestamp = now();
+  const operationKey = `p2p-dispute:${orderId}`;
   await env.DB.batch([
-    stmt(env.DB, "INSERT INTO p2p_disputes(id,order_id,opened_by,reason,evidence_json,status,created_at) VALUES (?,?,?,?,?,'OPEN',?)", disputeId, orderId, actor.id, reason, JSON.stringify(Array.isArray(body.evidence) ? body.evidence.slice(0,5) : []), now()),
-    stmt(env.DB, 'INSERT INTO fraud_signals(id,user_id,signal_type,severity,payload_json,created_at) VALUES (?,?,?,?,?,?)', uid(), actor.id, 'P2P_DISPUTE', 'LOW', JSON.stringify({ disputeId, orderId }), now()),
+    stmt(env.DB, "UPDATE p2p_orders SET status='DISPUTED' WHERE id=? AND status='PENDING'", orderId),
+    assertion(env.DB, `${operationKey}:order`),
+    stmt(env.DB, "UPDATE p2p_escrows SET status='FROZEN',updated_at=? WHERE order_id=? AND asset_type='ITEM' AND status='LOCKED' AND quantity=?", timestamp, orderId, Number(order.quantity)),
+    assertion(env.DB, `${operationKey}:item-escrow`),
+    stmt(env.DB, "UPDATE p2p_escrows SET status='FROZEN',updated_at=? WHERE order_id=? AND asset_type='COIN' AND status='LOCKED' AND coin_amount=?", timestamp, orderId, Number(order.gross_coins)),
+    assertion(env.DB, `${operationKey}:coin-escrow`),
+    stmt(env.DB, "INSERT INTO p2p_disputes(id,order_id,opened_by,reason,evidence_json,status,created_at) VALUES (?,?,?,?,?,'OPEN',?)", disputeId, orderId, actor.id, reason, JSON.stringify(Array.isArray(body.evidence) ? body.evidence.slice(0,5) : []), timestamp),
+    stmt(env.DB, 'INSERT INTO fraud_signals(id,user_id,signal_type,severity,payload_json,created_at) VALUES (?,?,?,?,?,?)', uid(), actor.id, 'P2P_DISPUTE', 'LOW', JSON.stringify({ disputeId, orderId }), timestamp),
+    stmt(env.DB, 'DELETE FROM tx_assertions WHERE id LIKE ?', `${operationKey}%`),
   ]);
-  return json({ ok: true, disputeId });
+  return json({ ok: true, disputeId, orderId, status: 'DISPUTED' });
 }
 
 async function adminResolveDispute(request, env, actor, disputeId) {
@@ -1290,17 +1421,25 @@ async function adminResolveDispute(request, env, actor, disputeId) {
   const body = await bodyJSON(request);
   const decision = requireText(body.decision, 'decision', 30);
   const reason = requireReason(body.reason);
-  if (decision === 'RESOLVED_BUYER' || decision === 'RESOLVED_SELLER') throw new HttpError(409, 'Settlement reversal belum tersedia. Sengketa tidak dapat diputus memenangkan pembeli atau penjual.');
-  if (decision !== 'REJECTED') throw new HttpError(400, 'Keputusan tidak valid.');
+  if (!['RESOLVED_BUYER','RESOLVED_SELLER','REJECTED'].includes(decision)) throw new HttpError(400, 'Keputusan tidak valid.');
   const dispute = await one(env.DB, "SELECT * FROM p2p_disputes WHERE id=? AND status IN ('OPEN','UNDER_REVIEW')", disputeId);
   if (!dispute) throw new HttpError(404, 'Sengketa aktif tidak ditemukan.');
+  const order = await one(env.DB, "SELECT * FROM p2p_orders WHERE id=? AND status='DISPUTED'", dispute.order_id);
+  if (!order) throw new HttpError(409, 'Order tidak lagi menunggu keputusan sengketa.');
   const timestamp = now();
-  await env.DB.batch([
-    stmt(env.DB, 'UPDATE p2p_disputes SET status=?,decision=?,reviewed_by=?,resolved_at=? WHERE id=? AND status IN (\'OPEN\',\'UNDER_REVIEW\')', decision, reason, actor.telegram_id, timestamp, disputeId),
-    stmt(env.DB, 'INSERT INTO admin_audit_logs(id,actor_telegram_id,actor_role,action,target_type,target_id,old_value_json,new_value_json,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)', uid(), actor.telegram_id, actor.role, 'P2P_DISPUTE_RESOLVE', 'DISPUTE', disputeId, JSON.stringify({ status: dispute.status }), JSON.stringify({ status: decision }), reason, timestamp),
-  ]);
-  return json({ ok: true, disputeId, status: decision });
+  const audit = stmt(env.DB, 'INSERT INTO admin_audit_logs(id,actor_telegram_id,actor_role,action,target_type,target_id,old_value_json,new_value_json,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)', uid(), actor.telegram_id, actor.role, 'P2P_DISPUTE_RESOLVE', 'DISPUTE', disputeId, JSON.stringify({ status: dispute.status, orderStatus: order.status }), JSON.stringify({ status: decision, orderStatus: decision === 'RESOLVED_BUYER' ? 'CANCELLED' : 'SETTLED' }), reason, timestamp);
+  const updateDispute = stmt(env.DB, 'UPDATE p2p_disputes SET status=?,decision=?,reviewed_by=?,resolved_at=? WHERE id=? AND status IN (\'OPEN\',\'UNDER_REVIEW\')', decision, reason, actor.telegram_id, timestamp, disputeId);
+  const checkDispute = assertion(env.DB, `p2p-dispute-resolution:${disputeId}:dispute`);
+  if (decision === 'RESOLVED_BUYER') {
+    await refundDisputedP2POrder(env.DB, order.id, timestamp, [updateDispute, checkDispute, audit]);
+    await logEvent(env.DB, actor.id, 'p2p_dispute_refunded_buyer', { disputeId, orderId: order.id });
+    return json({ ok: true, disputeId, orderId: order.id, status: decision, orderStatus: 'CANCELLED' });
+  }
+  await settleP2POrder(env.DB, order.id, timestamp, 'DISPUTED', [updateDispute, checkDispute, audit]);
+  await logEvent(env.DB, actor.id, 'p2p_dispute_released_seller', { disputeId, orderId: order.id, decision });
+  return json({ ok: true, disputeId, orderId: order.id, status: decision, orderStatus: 'SETTLED' });
 }
+
 
 async function purchaseBuilding(request, env, actor) {
   const body = await bodyJSON(request);
@@ -1412,7 +1551,7 @@ async function collectAnimalProduct(request, env, actor, animalId) {
 async function routeAPI(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
-  if (path === '/api/health' && request.method === 'GET') return json({ ok: true, service: 'telegram-farm-simulator', version: '2.1.18', time: now() });
+  if (path === '/api/health' && request.method === 'GET') return json({ ok: true, service: 'telegram-farm-simulator', version: '2.1.19', time: now() });
   if (path === '/api/auth/telegram' && request.method === 'POST') {
     const edgeIp = request.headers.get('CF-Connecting-IP') || 'unknown';
     await enforceRateLimit(env.DB, `ip:${edgeIp}`, 'TELEGRAM_AUTH', 12, 60);
@@ -1468,6 +1607,11 @@ async function routeAPI(request, env, ctx) {
   if (path === '/api/market/p2p/listings' && request.method === 'GET') {
     const access = await requireP2PAccess(env.DB, env);
     return json({ listings: await getP2PListings(env.DB, { userId: actor.id, itemId: url.searchParams.get('itemId') || undefined }), ...access });
+  }
+  if (path === '/api/market/p2p/orders' && request.method === 'GET') {
+    const access = await requireP2PAccess(env.DB, env);
+    const orders = await all(env.DB, "SELECT o.id,o.listing_id,o.buyer_user_id,o.seller_user_id,o.item_id,i.name AS item_name,o.quantity,o.gross_coins,o.tax_coins,o.net_coins,o.status,o.created_at,o.settles_at,o.settled_at,d.status AS dispute_status FROM p2p_orders o JOIN item_catalog i ON i.item_id=o.item_id LEFT JOIN p2p_disputes d ON d.order_id=o.id WHERE o.buyer_user_id=? OR o.seller_user_id=? ORDER BY o.created_at DESC LIMIT 50", actor.id, actor.id);
+    return json({ orders, ...access });
   }
   if (path === '/api/market/p2p/listings' && request.method === 'POST') return createP2PListing(request, env, actor);
   match = path.match(/^\/api\/market\/p2p\/listings\/([^/]+)\/(buy|cancel)$/);
@@ -1542,13 +1686,13 @@ async function expireP2PListings(db, timestamp) {
       stmt(db, 'INSERT INTO inventory_ledger(id,transaction_id,user_id,item_id,delta,quantity_after,reason,source_id,idempotency_key,created_at) SELECT ?,?,?,?,?,quantity,\'P2P_ESCROW_EXPIRE_RELEASE\',?,?,? FROM inventory WHERE user_id=? AND item_id=?', uid(), key, listing.seller_user_id, listing.item_id, quantity, listing.id, `${key}:inventory`, timestamp, listing.seller_user_id, listing.item_id),
       stmt(db, "UPDATE p2p_listings SET status='EXPIRED',remaining_quantity=0,updated_at=? WHERE id=? AND status='ACTIVE' AND expires_at<=?", timestamp, listing.id, timestamp),
       assertion(db, `${key}:listing`),
-      stmt(db, "UPDATE p2p_escrows SET status='RELEASED',quantity=0,updated_at=? WHERE listing_id=? AND asset_type='ITEM' AND status='LOCKED'", timestamp, listing.id),
+      stmt(db, "UPDATE p2p_escrows SET status='RELEASED',quantity=0,updated_at=? WHERE listing_id=? AND order_id IS NULL AND asset_type='ITEM' AND status='LOCKED'", timestamp, listing.id),
     ]);
     released += quantity;
   }
   await db.batch([
     stmt(db, "UPDATE p2p_listings SET status='EXPIRED',updated_at=? WHERE status='ACTIVE' AND expires_at<=? AND remaining_quantity=0", timestamp, timestamp),
-    stmt(db, "UPDATE p2p_escrows SET status='RELEASED',quantity=0,updated_at=? WHERE asset_type='ITEM' AND status='LOCKED' AND listing_id IN (SELECT id FROM p2p_listings WHERE status='EXPIRED')", timestamp),
+    stmt(db, "UPDATE p2p_escrows SET status='RELEASED',quantity=0,updated_at=? WHERE asset_type='ITEM' AND order_id IS NULL AND status='LOCKED' AND listing_id IN (SELECT id FROM p2p_listings WHERE status='EXPIRED')", timestamp),
   ]);
   return { listings: expired.length, released };
 }
@@ -1562,6 +1706,7 @@ export default {
       stmt(env.DB, 'DELETE FROM api_rate_limits WHERE window_start < ?', timestamp - 3_600),
     ]);
     const expiry = await expireP2PListings(env.DB, timestamp);
+    const p2pSettlement = await settlePendingP2POrders(env.DB, timestamp);
     const dayStart = Math.floor(timestamp / 86_400) * 86_400;
     const existingSnapshot = await one(env.DB,
       "SELECT id FROM analytics_events WHERE event_name='system_daily_economy_snapshot' AND created_at>=? AND created_at<? LIMIT 1",
@@ -1574,9 +1719,9 @@ export default {
         one(env.DB, 'SELECT COUNT(*) AS transactions,COALESCE(SUM(gross_coins),0) AS volume,COALESCE(SUM(tax_coins),0) AS tax FROM p2p_transactions'),
       ]);
       await env.DB.prepare("INSERT INTO analytics_events(id,event_name,event_properties_json,created_at) VALUES (?,'system_daily_economy_snapshot',?,?)")
-        .bind(uid(), JSON.stringify({ dayStart, timestamp, users: users.count, coinsInCirculation: wallets.coins, reservedCoins: wallets.reserved, officialMarket, p2p, expiredListings: expiry.listings, returnedItems: expiry.released }), timestamp).run();
+        .bind(uid(), JSON.stringify({ dayStart, timestamp, users: users.count, coinsInCirculation: wallets.coins, reservedCoins: wallets.reserved, officialMarket, p2p, expiredListings: expiry.listings, returnedItems: expiry.released, p2pAutoSettledOrders: p2pSettlement.settled }), timestamp).run();
     }
   },
 };
 
-export { handle, HttpError, bootstrap, ensurePlayer, adminSummary, adminControlUpdate, adminResolveDispute };
+export { handle, HttpError, bootstrap, ensurePlayer, adminSummary, adminControlUpdate, adminResolveDispute, settleP2POrder, refundDisputedP2POrder };
