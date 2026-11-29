@@ -11,7 +11,7 @@ Telegram Mini App farming RPG built from the active Cloudflare Worker deployment
 - Mini App frontend: `src/web.mjs`
 - Database migrations: `migrations/`
 
-This repository is a source-control migration of the active Worker snapshot. It is not a statement that every GRD acceptance criterion has passed. Production currently runs Worker version 24 with application version `2.1.17`.
+This repository is a source-control migration of the active Worker snapshot. It is not a statement that every GRD acceptance criterion has passed. Production currently runs Worker version 25 with application version `2.1.18`.
 
 ## Local development
 
