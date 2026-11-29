@@ -127,9 +127,18 @@ async function enforceRateLimit(db, subjectKey, actionKey, limit, windowSeconds 
 }
 
 async function authTelegram(request, env) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new HttpError(503, 'Login Telegram belum dikonfigurasi di server.');
+  if (typeof env.SESSION_SECRET !== 'string' || env.SESSION_SECRET.length < 32) {
+    throw new HttpError(503, 'Sesi login belum dikonfigurasi dengan aman di server.');
+  }
   const body = await bodyJSON(request);
   const initData = String(body.initData || '');
-  const telegramUser = await validateTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN);
+  let telegramUser;
+  try {
+    telegramUser = await validateTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN);
+  } catch {
+    throw new HttpError(401, 'Data login Telegram tidak valid atau sudah kedaluwarsa. Buka ulang Mini App dari bot.');
+  }
   const fingerprintBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(initData)));
   const fingerprint = Array.from(fingerprintBytes, (value) => value.toString(16).padStart(2, '0')).join('');
   const replayInsert = await env.DB.prepare('INSERT OR IGNORE INTO telegram_initdata_replays(fingerprint,telegram_id,created_at) VALUES (?,?,?)')
