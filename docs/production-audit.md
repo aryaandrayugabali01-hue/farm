@@ -131,3 +131,14 @@
 - **Database after deployment:** 0 users, 0 admins, 0 economy overrides, 15 Official Market catalog rows and 15 stock rows; rate-limit table empty. No player or coin data created/changed by this release.
 - **Configuration preserved:** D1 binding and compatibility settings present; secret names still only `OWNER_TELEGRAM_IDS`, `SESSION_SECRET`, and `TELEGRAM_WEBHOOK_SECRET`; `TELEGRAM_BOT_TOKEN` still missing. `P2P_STAGING_ENABLED=false` and `STARS_SALES_ENABLED=false`.
 - **Observability:** last sampled query around deployment returned zero Worker error events. The connector cannot reach the workers.dev hostname for direct external fetch, so live HTTP smoke testing is not claimed.
+
+## P2P escrow workflow — application 2.1.19
+
+- P2P purchase reserves buyer coins and the selected quantity of the seller item escrow, then creates per-order ITEM and COIN escrow rows. Order status is `PENDING`; buyer inventory and seller proceeds are unchanged before settlement.
+- Each order stores tax basis points and a settlement deadline. Default hold is 24 hours; authorized admin configuration can set a 1–7 day window.
+- The scheduled handler settles due, undisputed orders atomically. It debits reserved buyer coins, credits seller gross, records tax sink, delivers inventory, updates escrow/order states, and appends coin/inventory ledgers and trade history.
+- Disputes can be filed only while a PENDING order is held in escrow. Both escrow assets freeze and order status becomes DISPUTED. Buyer resolution refunds reserved coins and returns item to seller; seller/rejected resolution settles the funds and item. Decision and audit log are committed in the same D1 batch.
+- Listing cancel/expiry affects listing-level escrow only (`order_id IS NULL`), preserving pending order escrow.
+- Mini App adds P2P order history, settlement deadline, and dispute action. Staging access appears only when the staging flag is enabled.
+- Public P2P remains OFF until Telegram policy review, moderation and release approvals.
+- Migration `0004_p2p_escrow_settlement.sql` adds tax terms, settlement deadline, and pending-settlement index to `p2p_orders`.
