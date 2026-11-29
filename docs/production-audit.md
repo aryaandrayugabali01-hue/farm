@@ -142,3 +142,9 @@
 - Mini App adds P2P order history, settlement deadline, and dispute action. Staging access appears only when the staging flag is enabled.
 - Public P2P remains OFF until Telegram policy review, moderation and release approvals.
 - Migration `0004_p2p_escrow_settlement.sql` adds tax terms, settlement deadline, and pending-settlement index to `p2p_orders`.
+
+## P2P implementation verification notes
+
+- Bootstrap now passes the runtime environment into the response and includes `stagingEnabled`; the Mini App can distinguish explicitly enabled staging from the public P2P gate.
+- P2P escrow settlement writes seller gross ledger balance immediately after the gross credit, and the tax sink ledger records the post-tax balance. A new integration assertion checks the correct balance-after values.
+- The 15-minute scheduled settlement loop isolates order failures: an invalid escrow/order logs an error and is retried later without blocking other due orders. D1 batch assertions preserve rollback for each affected order.
