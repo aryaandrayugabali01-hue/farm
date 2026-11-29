@@ -26,7 +26,7 @@ async function postAuth(env, initData = "bad-init-data") {
   }), { DB: rateLimitDb(), ...env }, {});
 }
 
-test("Worker liveness endpoint reports the deployed V2.1.18 application version", async () => {
+test("Worker liveness endpoint reports the deployed V2.1.19 application version", async () => {
   const response = await handle(
     new Request("https://farm.example/api/health"),
     { APP_ORIGIN: "https://farm.example" },
@@ -36,7 +36,7 @@ test("Worker liveness endpoint reports the deployed V2.1.18 application version"
 
   assert.equal(response.status, 200);
   assert.equal(body.ok, true);
-  assert.equal(body.version, "2.1.18");
+  assert.equal(body.version, "2.1.19");
 });
 
 test("Telegram login reports missing bot token as service unavailable", async () => {
