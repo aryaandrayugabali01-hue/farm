@@ -66,3 +66,13 @@ Keep P2P public access closed until policy review, escrow, disputes, fraud contr
 ## CI
 
 GitHub Actions runs syntax checks, core unit tests, and local D1 migration validation on pushes and pull requests.
+
+## Manual production deployment
+
+A guarded GitHub Actions workflow is available under **Actions → Deploy Cloudflare Worker**. It only runs when manually dispatched with the exact confirmation input `DEPLOY`. Before dispatching:
+
+1. Add a GitHub Actions repository secret named `CLOUDFLARE_API_TOKEN` with Cloudflare Workers Scripts write permission for the Primary account.
+2. Confirm the required Telegram secrets are installed on the Worker and that the production owner ID/admin flow is ready.
+3. Confirm the P2P and Stars release flags should remain closed for the deployment.
+
+The workflow repeats syntax checks and unit tests before `wrangler deploy`. It does not apply SQL migrations to the production D1 database.
