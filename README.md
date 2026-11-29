@@ -7,11 +7,11 @@ Telegram Mini App farming RPG built from the active Cloudflare Worker deployment
 - Worker: https://telegram-farm-simulator-v21.premiumdigital-id.workers.dev/
 - Health route: `GET /api/health`
 - D1 database: `telegram-farm-simulator-v21-prod`
-- Backend modules: `src/index.mjs`, `src/telegram.mjs`, `src/core.mjs`, `src/drama.mjs`
+- Backend modules: `src/index.mjs`, `src/telegram.mjs`, `src/core.mjs`, `src/drama.mjs`, `src/rate-limit.mjs`
 - Mini App frontend: `src/web.mjs`
 - Database migrations: `migrations/`
 
-This repository is a source-control migration of the active Worker snapshot. It is not a statement that every GRD acceptance criterion has passed. Production currently runs Worker version 22 with application version `2.1.16`.
+This repository is a source-control migration of the active Worker snapshot. It is not a statement that every GRD acceptance criterion has passed. Production currently runs Worker version 24 with application version `2.1.17`.
 
 ## Local development
 
@@ -49,6 +49,8 @@ npx wrangler secret put TELEGRAM_BOT_TOKEN
 The current production Worker is missing `TELEGRAM_BOT_TOKEN`; the owner/admin row is also not provisioned yet. See [Production audit](docs/production-audit.md).
 
 ## Database migrations
+
+`migrations/0003_api_rate_limits.sql` adds atomic database-backed API rate-limit counters. It is additive and does not change player state.
 
 `migrations/0001_initial_schema.sql` creates the application schema, indexes, and ledger immutability triggers.
 
