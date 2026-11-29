@@ -52,6 +52,8 @@ The current production Worker is missing `TELEGRAM_BOT_TOKEN`; the owner/admin r
 
 `migrations/0003_api_rate_limits.sql` adds atomic database-backed API rate-limit counters. It is additive and does not change player state.
 
+`migrations/0004_p2p_escrow_settlement.sql` adds immutable P2P tax terms and settlement deadlines to orders. P2P orders reserve coins and item escrow before automatic settlement.
+
 `migrations/0001_initial_schema.sql` creates the application schema, indexes, and ledger immutability triggers.
 
 `migrations/0002_seed_catalog.sql` restores the baseline crop, item, building, animal, NPC, story, quest, region, Official Market, buyback-rule, premium, and world-event catalogs.
