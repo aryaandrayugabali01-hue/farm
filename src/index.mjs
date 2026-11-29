@@ -195,7 +195,7 @@ async function idempotentResult(db, action) {
   return null;
 }
 
-async function bootstrap(db, actor) {
+async function bootstrap(db, actor, env = {}) {
   const timestamp = now();
   const [profile, wallet, progress, rawPlots, inventoryRows, storyState, relationships, quests] = await Promise.all([
     one(db, 'SELECT display_name,username,avatar_url,locale,timezone,preferences_json FROM user_profiles WHERE user_id=?', actor.id),
@@ -254,7 +254,7 @@ async function bootstrap(db, actor) {
       animalCatalog,
     },
     story, relationships, quests, world, officialMarket: catalog,
-    p2p: { listings: p2pListings, orders: p2pOrders, publicEnabled: p2pEnabled, stagingNotice: !p2pEnabled },
+    p2p: { listings: p2pListings, orders: p2pOrders, publicEnabled: p2pEnabled, stagingEnabled: env.P2P_STAGING_ENABLED === true || env.P2P_STAGING_ENABLED === 'true', stagingNotice: !p2pEnabled },
     serverTime: timestamp, admin: { role: adminRole, allowed: adminRole !== 'PLAYER' },
     settings: { quality: 'BALANCED', reduceMotion: false, disableParallax: false, silent: false },
   };
@@ -555,7 +555,7 @@ async function settleP2POrder(db, orderId, timestamp = now(), expectedStatus = '
     stmt(db, 'INSERT INTO inventory(user_id,item_id,quantity,updated_at) VALUES (?,?,?,?) ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=inventory.quantity+excluded.quantity,updated_at=excluded.updated_at', order.buyer_user_id, order.item_id, quantity, timestamp),
     stmt(db, "INSERT INTO inventory_ledger(id,transaction_id,user_id,item_id,delta,quantity_after,reason,source_id,idempotency_key,created_at) SELECT ?,?,?,?,?,quantity,'P2P_PURCHASE',?,?,? FROM inventory WHERE user_id=? AND item_id=?", uid(), transactionId, order.buyer_user_id, order.item_id, quantity, orderId, `${operationKey}:inventory`, timestamp, order.buyer_user_id, order.item_id),
     stmt(db, "INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins,'P2P_PURCHASE','P2P',?,?,? FROM wallets WHERE user_id=?", uid(), transactionId, order.buyer_user_id, -gross, orderId, `${operationKey}:buyer-coins`, timestamp, order.buyer_user_id),
-    stmt(db, "INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins+?,'P2P_SALE_GROSS','P2P',?,?,? FROM wallets WHERE user_id=?", uid(), transactionId, order.seller_user_id, gross, tax, orderId, `${operationKey}:seller-gross-ledger`, timestamp, order.seller_user_id),
+    stmt(db, "INSERT INTO coin_ledger(id,transaction_id,user_id,delta,balance_after,category,source_type,source_id,idempotency_key,created_at) SELECT ?,?,?,?,coins,'P2P_SALE_GROSS','P2P',?,?,? FROM wallets WHERE user_id=?", uid(), transactionId, order.seller_user_id, gross, orderId, `${operationKey}:seller-gross-ledger`, timestamp, order.seller_user_id),
   );
   if (tax > 0) {
     statements.push(
@@ -610,11 +610,17 @@ async function refundDisputedP2POrder(db, orderId, timestamp, extraStatements = 
 async function settlePendingP2POrders(db, timestamp) {
   const due = await all(db, "SELECT id FROM p2p_orders WHERE status='PENDING' AND settles_at<=? ORDER BY settles_at ASC LIMIT 100", timestamp);
   let settled = 0;
+  let failed = 0;
   for (const order of due) {
-    await settleP2POrder(db, order.id, timestamp, 'PENDING');
-    settled += 1;
+    try {
+      await settleP2POrder(db, order.id, timestamp, 'PENDING');
+      settled += 1;
+    } catch (error) {
+      failed += 1;
+      console.error(JSON.stringify({ event: 'p2p_auto_settlement_failed', orderId: order.id, message: error?.message || 'unknown' }));
+    }
   }
-  return { settled };
+  return { settled, failed };
 }
 
 async function buyP2PListing(request, env, actor, listingId) {
@@ -1584,7 +1590,7 @@ async function routeAPI(request, env, ctx) {
     await enforceRateLimit(env.DB, `user:${actor.id}`, actionKey, limit, 60);
   }
   let match;
-  if (path === '/api/bootstrap' && request.method === 'GET') return json(await bootstrap(env.DB, actor));
+  if (path === '/api/bootstrap' && request.method === 'GET') return json(await bootstrap(env.DB, actor, env));
   if (path === '/api/me' && request.method === 'GET') return json({ id: actor.id, telegramId: actor.telegram_id, displayName: actor.display_name, role: actor.role });
   if (path === '/api/village/buildings' && request.method === 'POST') return purchaseBuilding(request, env, actor);
   if (path === '/api/village/animals' && request.method === 'POST') return purchaseAnimal(request, env, actor);
