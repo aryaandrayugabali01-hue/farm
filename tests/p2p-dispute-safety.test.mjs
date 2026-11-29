@@ -22,7 +22,7 @@ function createConfigDb(initial = {}) {
   const writes = [];
   const db = {
     prepare(sql) {
-      return {
+      const statement = {
         args: [],
         bind(...args) { this.args = args; return this; },
         async first() {
@@ -41,6 +41,7 @@ function createConfigDb(initial = {}) {
           return { meta: { changes: 1 } };
         }
       };
+      return statement;
     },
     async batch(statements) {
       for (const statement of statements) await statement.run();
@@ -49,7 +50,7 @@ function createConfigDb(initial = {}) {
   return { db, configs, writes };
 }
 
-test("OWNER can record dispute readiness after the escrow reversal path is implemented", async () => {
+test("OWNER can record dispute readiness after escrow reversal is implemented", async () => {
   const { db, configs, writes } = createConfigDb();
   const actor = { id: "owner-1", telegram_id: "100001", role: "OWNER" };
   const response = await adminControlUpdate(request({
@@ -68,7 +69,7 @@ test("OWNER can record dispute readiness after the escrow reversal path is imple
   assert.match(writes[1].sql, /INSERT INTO admin_audit_logs/);
 });
 
-test("P2P public cannot be enabled while policy and moderation gates remain false", async () => {
+test("P2P public remains closed unless policy, moderation, and dispute readiness are all true", async () => {
   const { db, writes } = createConfigDb({ p2p_dispute_resolution_ready: true });
   const actor = { id: "owner-1", telegram_id: "100001", role: "OWNER" };
   await assert.rejects(
