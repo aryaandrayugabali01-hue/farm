@@ -110,3 +110,9 @@
 - `RESOLVED_BUYER` and `RESOLVED_SELLER` dispute decisions now return HTTP 409 instead of recording an outcome without returning funds/items. Dismissal as `REJECTED` remains available with audit logging.
 - The public P2P readiness gate stays false until an actual escrow hold/reversal implementation and tests are added.
 - This source patch is application version `2.1.18`; it is deployed only after CI passes.
+
+## Authentication endpoint status handling — application 2.1.18
+
+- The Telegram auth route now returns HTTP 503 when `TELEGRAM_BOT_TOKEN` or a sufficiently long `SESSION_SECRET` is not configured.
+- Invalid, expired, or malformed Telegram `initData` now returns HTTP 401 instead of being misreported as HTTP 500.
+- Added Worker-handler integration tests for health version reporting and these authentication response cases.
