@@ -1,0 +1,41 @@
+# Cloudflare production audit
+
+**Audit date:** 2026-11-29  
+**Account:** Cloudflare Primary  
+**Worker:** `telegram-farm-simulator-v21`  
+**Worker URL:** https://telegram-farm-simulator-v21.premiumdigital-id.workers.dev/  
+**Active version:** 22 (`2f8e1fb5-183c-4c35-97e4-e9b6b7d03440`)  
+**Active deployment:** `31ca04e1-80c1-4a70-8135-e4ce89454345`, 100% traffic  
+**D1:** `telegram-farm-simulator-v21-prod`
+
+## Verified runtime facts
+
+- The active Worker version annotation is `V2.1.15: one-hour Telegram initData expiry and one-time replay fingerprint protection`.
+- The deployed multipart source contains five modules: `index.mjs`, `telegram.mjs`, `web.mjs`, `core.mjs`, and `drama.mjs`.
+- Backend source contains Telegram initData verification/session code, farm actions, Official Market, P2P listing/order code, admin routes, webhook handling, and Telegram Stars invoice/payment handlers.
+- Frontend source is served by `web.mjs` and includes the Three.js/WebGL mini-app interface.
+- The `/api/health` route is present in source and reports version `2.1.15`. A live public HTTP health request was not independently confirmed during this migration.
+- D1 has 60 application tables, 15 explicit indexes, and four append-only ledger triggers. Cloudflare internal tables are excluded from these migrations.
+- Seeded content includes six crops, 18 items, six buildings, three animal types, four NPCs, 16 story events, three quests, five world regions, 15 Official Market catalog and stock rows, nine buyback rules, and three premium SKUs.
+- Current production player tables `users`, `plots`, `wallets`, and `coin_ledger` are empty. `admin_users` is also empty.
+- `market_economy_config` is empty. The repository preserves this state rather than inventing production economic values.
+- Worker flags `P2P_STAGING_ENABLED` and `STARS_SALES_ENABLED` are both `false`.
+- Secret names present: `OWNER_TELEGRAM_IDS`, `SESSION_SECRET`, `TELEGRAM_WEBHOOK_SECRET`. `TELEGRAM_BOT_TOKEN` is not present.
+
+## Launch blockers
+
+1. Install a valid `TELEGRAM_BOT_TOKEN` as a Worker secret. Without it, Telegram initData validation and bot API calls cannot be completed.
+2. Log in with the actual owner Telegram account after setting `OWNER_TELEGRAM_IDS`. Source code creates an `OWNER` row for matching Telegram IDs; that row does not exist yet.
+3. Populate and audit `market_economy_config` using the in-game admin control flow and approved economy values.
+4. Replace placeholder support contact `@your_support_account` with the real support destination.
+5. Execute real Telegram login, webhook, plant/water/harvest, Official Market, admin RBAC, idempotency/concurrency, backup/restore, P2P staging, and Stars sandbox/payment-support tests before opening release gates.
+6. Confirm the public `/api/health` endpoint and Android Telegram WebView behaviour with a live device/browser session.
+
+## Safety of this repository migration
+
+- The source modules are copied from the active Worker snapshot.
+- The D1 schema migration contains schema objects only.
+- The seed migration contains gameplay catalogs, story/world content, Official Market catalogs/stock and buyback rules, and premium catalog entries.
+- Personal player records, balances, wallets, append-only ledgers, payment transactions, secret values, and analytics events are not copied.
+- The initial migrations are intended for a new/local database. The existing production D1 database is already provisioned and seeded; do not apply `0001` or `0002` to that live database.
+- P2P and Stars release flags remain OFF.
