@@ -69,3 +69,13 @@
 - The `admin_users` table remains empty. After installing the Bot Token, verify `OWNER_TELEGRAM_IDS` contains the actual owner Telegram numeric ID, then sign in once to trigger OWNER bootstrap.
 - `SUPPORT_CONTACT` remains `@your_support_account` and needs the real support account before public release.
 - P2P public and Stars sales remain disabled. Keep them closed until GRD V2.1 policy, dispute, moderation, refund, and payment acceptance checks are completed.
+
+## Follow-up security remediation — database-backed rate limiting
+
+- Production source inspection confirmed that transaction endpoints had idempotency protection but no request-rate limit.
+- Added an atomic D1 sliding-window counter keyed by request subject and action class.
+- Initial per-minute thresholds: Telegram login 12 per edge IP; gameplay writes 30 per player; Official Market writes 20; social writes 20; admin writes 20; P2P writes 10; authenticated Telegram webhook updates 120 globally after secret verification.
+- Rate-limit records older than one hour are removed by the existing 15-minute scheduled task.
+- HTTP 429 responses include a retry delay; rate-limit checks happen before any gameplay mutation.
+- The additive D1 migration creates only the rate-limit table and its cleanup index. It does not alter player balances, inventories, ledgers, listings, or payments.
+- Application version for this patch: `2.1.17`.
