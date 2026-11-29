@@ -73,9 +73,25 @@
 ## Follow-up security remediation — database-backed rate limiting
 
 - Production source inspection confirmed that transaction endpoints had idempotency protection but no request-rate limit.
-- Added an atomic D1 sliding-window counter keyed by request subject and action class.
+- Added an atomic D1 fixed-window counter keyed by request subject and action class.
 - Initial per-minute thresholds: Telegram login 12 per edge IP; gameplay writes 30 per player; Official Market writes 20; social writes 20; admin writes 20; P2P writes 10; authenticated Telegram webhook updates 120 globally after secret verification.
 - Rate-limit records older than one hour are removed by the existing 15-minute scheduled task.
 - HTTP 429 responses include a retry delay; rate-limit checks happen before any gameplay mutation.
 - The additive D1 migration creates only the rate-limit table and its cleanup index. It does not alter player balances, inventories, ledgers, listings, or payments.
 - Application version for this patch: `2.1.17`.
+
+## Latest production remediation — 2026-11-29, 2.1.17
+
+- **Application version:** `2.1.17`
+- **Cloudflare Worker version:** `24` (`1cdfd9ed-0f93-4836-a863-8222253f3255`)
+- **Deployment:** `f35a84da-2096-43a8-9cf6-320e48a9faba`
+- **Traffic:** 100% routed to version 24.
+- **GitHub head containing deployed source:** `20a92bc268396a2d0c13c8d8385703c5f5fbadad`
+- **CI:** run `46239275413` passed. 19 unit tests passed, 0 failed; all source syntax checks and D1 migrations `0001`, `0002`, and `0003` passed locally.
+- **Rate-limit D1 migration:** `api_rate_limits` and `idx_api_rate_limits_window_start` were created successfully in production using additive `CREATE ... IF NOT EXISTS` statements. The live SQL upsert was exercised with a temporary audit key: first and second requests were accepted at a test threshold of 2, third was rejected, and the temporary row was deleted.
+- **Rate-limit coverage:** login 12/minute/IP; gameplay 30/minute/player; Official Market 20/minute/player; social 20/minute/player; admin 20/minute/player; P2P 10/minute/player; Telegram webhook 120/minute after secret verification. Counters use fixed UTC-aligned windows and are purged by the 15-minute scheduled task after one hour.
+- **Post-deploy verification:** Worker version 24 is active at 100%; D1 rate-limit table exists and is empty after audit; Cloudflare Observability returned zero active issues and zero error events in the latest one-hour window.
+- **Production D1 remains:** 0 player accounts, 0 admin rows, 0 economy config overrides, 15 Official Market catalog rows and 15 stock rows. The only live data/schema change in this patch is the new empty rate-limit table and index.
+- **Flags preserved:** `P2P_STAGING_ENABLED=false`; `STARS_SALES_ENABLED=false`. Existing D1 binding, compatibility settings, and existing secret names remain present.
+- **Not yet smoke-tested:** player-authenticated gameplay endpoints and Telegram login/webhook. The production Worker still has no `TELEGRAM_BOT_TOKEN`, and `admin_users` has no OWNER row. No player account was created for testing.
+- **Public HTTP direct checks:** Cloudflare connector egress blocks direct requests to the `workers.dev` host; therefore this audit relies on deployment routing, D1 checks, and Cloudflare Observability data rather than claiming an HTTP smoke test against version 24.
