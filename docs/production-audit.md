@@ -39,3 +39,11 @@
 - Personal player records, balances, wallets, append-only ledgers, payment transactions, secret values, and analytics events are not copied.
 - The initial migrations are intended for a new/local database. The existing production D1 database is already provisioned and seeded; do not apply `0001` or `0002` to that live database.
 - P2P and Stars release flags remain OFF.
+
+## Follow-up production code audit — P2P readiness gate
+
+- Detected a deadlocked release control: `isP2PPublicEnabled()` required `p2p_dispute_resolution_ready=true`, but `adminControlUpdate()` did not allow that key. There was no supported admin path to record dispute-resolution readiness.
+- Patched the P2P readiness gate so the OWNER role can record `p2p_dispute_resolution_ready`; public P2P still requires the requested public flag, policy approval, moderation readiness, dispute-resolution readiness, and no emergency pause.
+- Admin dashboard now reports dispute-resolution readiness and the configured 5% default P2P tax separately.
+- A dedicated unit test covers each fail-closed condition.
+- Production D1 currently has no P2P users/listings/orders, and `P2P_STAGING_ENABLED=false`; this fix does not open P2P or change player balances.
