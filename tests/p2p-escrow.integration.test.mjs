@@ -61,6 +61,8 @@ test("P2P settlement delivers items, pays seller net, and sinks tax atomically",
   assert.equal(sqlite.prepare("SELECT quantity FROM inventory WHERE user_id='buyer' AND item_id='carrot'").get().quantity, 2);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM p2p_transactions").get().n, 1);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM coin_ledger").get().n, 3);
+  assert.equal(sqlite.prepare("SELECT balance_after FROM coin_ledger WHERE category='P2P_SALE_GROSS'").get().balance_after, 200);
+  assert.equal(sqlite.prepare("SELECT balance_after FROM coin_ledger WHERE category='P2P_TAX_SINK'").get().balance_after, 195);
   assert.equal(sqlite.prepare("SELECT status FROM p2p_escrows WHERE id='item-escrow'").get().status, "SETTLED");
   assert.equal(sqlite.prepare("SELECT status FROM p2p_escrows WHERE id='coin-escrow'").get().status, "SETTLED");
   assert.equal(sqlite.prepare("SELECT status FROM p2p_orders WHERE id='order-1'").get().status, "SETTLED");
