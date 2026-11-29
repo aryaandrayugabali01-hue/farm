@@ -2,6 +2,7 @@ import { calcLevel, getCropState, calculateP2PTax, chooseHarvestQuality, randomI
 import { validateTelegramInitData, createSession, verifySession, telegramBotCall, verifyWebhookSecret } from './telegram.mjs';
 import { selectDramaEvent } from './drama.mjs';
 import { webFiles } from './web.mjs';
+import { consumeRateLimit } from './rate-limit.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 const now = () => Math.floor(Date.now() / 1000);
@@ -108,6 +109,21 @@ async function ensurePlayer(db, telegramUser, env = {}) {
   }
   const admin = await one(db, 'SELECT role FROM admin_users WHERE telegram_user_id = ? AND active = 1', String(telegramUser.id));
   return { internalId: user.id, telegramId: String(telegramUser.id), role: admin?.role || 'PLAYER' };
+}
+
+async function enforceRateLimit(db, subjectKey, actionKey, limit, windowSeconds = 60) {
+  const timestamp = now();
+  const allowed = await consumeRateLimit(db, {
+    subjectKey,
+    actionKey,
+    limit,
+    windowSeconds,
+    timestampSeconds: timestamp,
+  });
+  if (!allowed) {
+    const retryAfterSeconds = windowSeconds - (timestamp % windowSeconds);
+    throw new HttpError(429, 'Terlalu banyak permintaan. Coba kembali setelah jeda singkat.', { retryAfterSeconds });
+  }
 }
 
 async function authTelegram(request, env) {
@@ -1174,6 +1190,7 @@ async function adminRefundStars(request, env, actor) {
 async function handleTelegramWebhook(request, env) {
   const received = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
   if (!verifyWebhookSecret(received, env.TELEGRAM_WEBHOOK_SECRET)) throw new HttpError(401, 'Invalid Telegram webhook secret.');
+  await enforceRateLimit(env.DB, 'telegram-webhook', 'TELEGRAM_WEBHOOK', 120, 60);
   const update = await bodyJSON(request);
   if (update.pre_checkout_query) {
     const query = update.pre_checkout_query;
@@ -1384,8 +1401,12 @@ async function collectAnimalProduct(request, env, actor, animalId) {
 async function routeAPI(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
-  if (path === '/api/health' && request.method === 'GET') return json({ ok: true, service: 'telegram-farm-simulator', version: '2.1.16', time: now() });
-  if (path === '/api/auth/telegram' && request.method === 'POST') return authTelegram(request, env);
+  if (path === '/api/health' && request.method === 'GET') return json({ ok: true, service: 'telegram-farm-simulator', version: '2.1.17', time: now() });
+  if (path === '/api/auth/telegram' && request.method === 'POST') {
+    const edgeIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+    await enforceRateLimit(env.DB, `ip:${edgeIp}`, 'TELEGRAM_AUTH', 12, 60);
+    return authTelegram(request, env);
+  }
   if (path === '/api/auth/dev' && request.method === 'POST') return authDev(request, env);
   if (path === '/telegram/webhook' && request.method === 'POST') return handleTelegramWebhook(request, env);
   if (request.method === 'GET' && webFiles[path]) {
@@ -1394,6 +1415,24 @@ async function routeAPI(request, env, ctx) {
   }
   if (!path.startsWith('/api/')) throw new HttpError(404, 'Not found.');
   const actor = await authenticate(request, env);
+  if (request.method === 'POST') {
+    let actionKey = 'GAMEPLAY_WRITE';
+    let limit = 30;
+    if (path.startsWith('/api/market/p2p/')) {
+      actionKey = 'P2P_WRITE';
+      limit = 10;
+    } else if (path.startsWith('/api/market/official/')) {
+      actionKey = 'OFFICIAL_MARKET_WRITE';
+      limit = 20;
+    } else if (path.startsWith('/api/social/')) {
+      actionKey = 'SOCIAL_WRITE';
+      limit = 20;
+    } else if (path.startsWith('/api/admin/')) {
+      actionKey = 'ADMIN_WRITE';
+      limit = 20;
+    }
+    await enforceRateLimit(env.DB, `user:${actor.id}`, actionKey, limit, 60);
+  }
   let match;
   if (path === '/api/bootstrap' && request.method === 'GET') return json(await bootstrap(env.DB, actor));
   if (path === '/api/me' && request.method === 'GET') return json({ id: actor.id, telegramId: actor.telegram_id, displayName: actor.display_name, role: actor.role });
@@ -1507,7 +1546,10 @@ export default {
   fetch: handle,
   async scheduled(controller, env, ctx) {
     const timestamp = now();
-    await env.DB.prepare('DELETE FROM telegram_initdata_replays WHERE created_at < ?').bind(timestamp - 86_400).run();
+    await env.DB.batch([
+      stmt(env.DB, 'DELETE FROM telegram_initdata_replays WHERE created_at < ?', timestamp - 86_400),
+      stmt(env.DB, 'DELETE FROM api_rate_limits WHERE window_start < ?', timestamp - 3_600),
+    ]);
     const expiry = await expireP2PListings(env.DB, timestamp);
     const dayStart = Math.floor(timestamp / 86_400) * 86_400;
     const existingSnapshot = await one(env.DB,
