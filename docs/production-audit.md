@@ -49,3 +49,23 @@
 - Production D1 currently has no P2P users/listings/orders, and `P2P_STAGING_ENABLED=false`; this fix does not open P2P or change player balances.
 
 - This production patch is versioned as application `2.1.16` and will be deployed only after CI passes.
+
+
+## Production remediation deployed — 2026-11-29
+
+- **Application version:** `2.1.16`
+- **Cloudflare Worker version:** `23` (`6084f805-a7b9-4d5a-baee-6d3cde0b155e`)
+- **Deployment:** `f84487a9-d289-4bdb-aaa3-e3317c0ade1d`
+- **Traffic:** 100% routed to version 23
+- **Source verification:** deployed `index.mjs` reports `2.1.16`; `isP2PPublicReady` helper and OWNER-only dispute readiness configuration are present.
+- **Live configuration verification:** D1 binding, compatibility date/flags, and existing secret bindings remained present after source-only update. `P2P_STAGING_ENABLED=false` and `STARS_SALES_ENABLED=false` remain unchanged.
+- **Post-deploy health evidence:** Cloudflare Observability reported zero active issues and zero error events in the latest one-hour audit window. The latest root-page request in telemetry returned HTTP 200. No request to `/api/health` or Telegram authentication endpoint was observed, so those routes are not marked as live-smoke-tested.
+- **Production D1 snapshot:** 0 users, 0 plots, 0 wallets, 0 coin-ledger rows, 0 admin users; 15 Official Market catalog/stock rows remain seeded. P2P listings/orders/escrows/disputes and Stars orders/transactions/entitlements remain empty. No production rows were modified during remediation.
+- **CI:** final GitHub run `46227820763` passed; 7 unit tests passed, 0 failed; syntax checks and both local D1 migrations passed.
+
+### Remaining go-live blockers
+
+- A valid `TELEGRAM_BOT_TOKEN` is still missing from Cloudflare Worker secrets. Telegram initData login and Bot API calls cannot be end-to-end tested until it is installed.
+- The `admin_users` table remains empty. After installing the Bot Token, verify `OWNER_TELEGRAM_IDS` contains the actual owner Telegram numeric ID, then sign in once to trigger OWNER bootstrap.
+- `SUPPORT_CONTACT` remains `@your_support_account` and needs the real support account before public release.
+- P2P public and Stars sales remain disabled. Keep them closed until GRD V2.1 policy, dispute, moderation, refund, and payment acceptance checks are completed.
