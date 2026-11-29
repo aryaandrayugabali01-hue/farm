@@ -1,0 +1,22 @@
+name = "telegram-farm-simulator-v21"
+main = "src/index.mjs"
+compatibility_date = "2026-11-28"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+APP_ORIGIN = "https://telegram-farm-simulator-v21.premiumdigital-id.workers.dev"
+APP_URL = "https://telegram-farm-simulator-v21.premiumdigital-id.workers.dev"
+DEV_MODE = "false"
+P2P_STAGING_ENABLED = "false"
+STARS_SALES_ENABLED = "false"
+SUPPORT_CONTACT = "@your_support_account"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "telegram-farm-simulator-v21-prod"
+database_id = "898043b0-cb79-4260-a68a-e1ecea8c307f"
+migrations_dir = "migrations"
