@@ -1047,6 +1047,7 @@ async function adminControlUpdate(request, env, actor) {
   let value = body.value;
   if (key === 'p2p_tax_bps') value = requireInt(value, 'value', 0, 1000);
   else if (typeof value !== 'boolean') throw new HttpError(400, 'value harus berupa boolean.');
+  if (key === 'p2p_dispute_resolution_ready' && value === true) throw new HttpError(409, 'P2P belum mendukung settlement reversal yang diperlukan untuk menyelesaikan sengketa. Kesiapan sengketa tetap OFF.');
   const requested = key === 'p2p_public_enabled' ? value : await getConfig(env.DB, 'p2p_public_enabled', false);
   const policy = key === 'p2p_policy_approved' ? value : await getConfig(env.DB, 'p2p_policy_approved', false);
   const moderation = key === 'p2p_moderation_ready' ? value : await getConfig(env.DB, 'p2p_moderation_ready', false);
@@ -1280,7 +1281,8 @@ async function adminResolveDispute(request, env, actor, disputeId) {
   const body = await bodyJSON(request);
   const decision = requireText(body.decision, 'decision', 30);
   const reason = requireReason(body.reason);
-  if (!['RESOLVED_BUYER','RESOLVED_SELLER','REJECTED'].includes(decision)) throw new HttpError(400, 'Keputusan tidak valid.');
+  if (decision === 'RESOLVED_BUYER' || decision === 'RESOLVED_SELLER') throw new HttpError(409, 'Settlement reversal belum tersedia. Sengketa tidak dapat diputus memenangkan pembeli atau penjual.');
+  if (decision !== 'REJECTED') throw new HttpError(400, 'Keputusan tidak valid.');
   const dispute = await one(env.DB, "SELECT * FROM p2p_disputes WHERE id=? AND status IN ('OPEN','UNDER_REVIEW')", disputeId);
   if (!dispute) throw new HttpError(404, 'Sengketa aktif tidak ditemukan.');
   const timestamp = now();
@@ -1568,4 +1570,4 @@ export default {
   },
 };
 
-export { handle, HttpError, bootstrap, ensurePlayer, adminSummary };
+export { handle, HttpError, bootstrap, ensurePlayer, adminSummary, adminControlUpdate, adminResolveDispute };
