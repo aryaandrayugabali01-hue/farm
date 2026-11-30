@@ -161,3 +161,24 @@
 - D1 binding, compatibility date/flags and existing secret names preserved. `P2P_STAGING_ENABLED=false`, `STARS_SALES_ENABLED=false`.
 - Last post-deploy Observability check: 0 active issues and 0 error events in sampled period. Direct HTTP smoke test against `workers.dev` is unavailable from connector egress; no claim of authenticated live gameplay is made.
 - Telegram integration remains blocked: `TELEGRAM_BOT_TOKEN` is absent, `admin_users` is empty, and support contact is still placeholder.
+
+
+## Follow-up production audit — Worker v26 and D1 market baseline
+
+- Cloudflare Worker is now version **26**, application health version **2.1.19**, with 100% traffic on deployment `b921b274-e17d-4f8b-b03e-25bbfd366261`.
+- All five deployed source modules (`index.mjs`, `telegram.mjs`, `web.mjs`, `core.mjs`, `drama.mjs`) were SHA-256 compared against GitHub `main`; all five match exactly.
+- Latest GitHub validation run `46241256100` completed successfully: syntax checks, unit tests, and local D1 migrations all passed.
+- Cloudflare Observability reports zero active issues. The latest scheduled runs complete with outcome `ok`; their D1 batch, all, and first operations are logged as OK.
+- D1 Official Market integrity: 15 catalog entries, 15 stock rows, 9 buyback rules, zero catalog entries missing stock, zero orphan buyback rules. All 15 catalog entries currently have status `AVAILABLE`.
+- Production D1 still has zero player users, wallets, plots, inventory, coin-ledger rows, and admin users.
+- Seeded eight version-1 economy control records and matching system audit entries: Official Market unpaused; P2P public, policy approval, moderation readiness, dispute readiness, and emergency pause all false; P2P tax 500 bps (5%); settlement hold 86,400 seconds.
+- Added idempotent migration `0005_grd_v21_market_baseline.sql` so fresh environments receive the same documented defaults. Production seed and audit entries were written successfully.
+- No player balances, catalog prices, stock quantities, or buyback prices were changed. P2P and Stars feature flags remain disabled.
+- A direct HTTP smoke request from the Cloudflare connector execution sandbox was blocked by that sandbox's outbound request policy (403); this is not evidence of an application-origin 403. Runtime HTTP smoke remains unverified from this execution environment.
+
+### Remaining owner-dependent launch gates
+
+- Install a valid `TELEGRAM_BOT_TOKEN` as a Worker secret.
+- Verify `OWNER_TELEGRAM_IDS` contains the real owner Telegram numeric ID and complete the first owner login/bootstrap; `admin_users` currently has no rows.
+- Replace `SUPPORT_CONTACT` with the real support account.
+- Complete Telegram webhook, Mini App login, Android gameplay, payment/refund, and policy acceptance tests before public launch.
